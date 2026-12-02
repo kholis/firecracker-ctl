@@ -1,0 +1,15 @@
+# Downloaded Firecracker binaries, kernels, and VM runtime artifacts
+bin/
+kernels/
+vms/
+images/
+*.ext4
+*.sock
+*.pid
+*.log
+vm-config.json
+metadata.env
+
+# Personal local reference scripts
+run-fc-vm.sh
+boot-debian13.sh

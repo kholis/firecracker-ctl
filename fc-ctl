@@ -1,0 +1,668 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# fc-ctl: Firecracker microVM lifecycle manager
+# Manages create, start, stop, restart, delete, list, ssh, console for Linux VMs
+# ==============================================================================
+
+REAL_USER="${SUDO_USER:-$USER}"
+REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+FIRECRACKER_HOME="${FIRECRACKER_HOME:-${REAL_HOME}/firecracker}"
+FC_VER="${FC_VER:-v1.15.0}"
+ARCH="$(uname -m)"
+CI_BASE="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/${ARCH}"
+
+BIN_DIR="${FIRECRACKER_HOME}/bin"
+KERNEL_DIR="${FIRECRACKER_HOME}/kernels"
+VMS_DIR="${FIRECRACKER_HOME}/vms"
+
+FC_BIN="${BIN_DIR}/firecracker"
+KERNEL_FILE="${KERNEL_DIR}/vmlinux-6.1.155"
+
+DEFAULT_VCPUS=1
+DEFAULT_MEM_MIB=1024
+DEFAULT_DISK_SIZE="10G"
+
+# Subnet pool: 192.168.<OCTET>.0/24 (avoids 10.0.0.0/8, 172.16.0.0/12, and active host 192.168.x.x)
+SUBNET_MIN_OCTET=150
+SUBNET_MAX_OCTET=250
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+log()  { printf '[fc-ctl] %s\n' "$*"; }
+warn() { printf '[fc-ctl] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[fc-ctl] ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_cmd() {
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Required command '$cmd' not found in PATH."
+  done
+}
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command> [options]
+
+FIRECRACKER_HOME: ${FIRECRACKER_HOME}
+Default VM spec : ${DEFAULT_VCPUS} vCPU, ${DEFAULT_MEM_MIB} MiB RAM, ${DEFAULT_DISK_SIZE} disk
+Networking      : Auto-assigned 192.168.<X>.0/24 (conflict-checked against 'ip -br a' & 'ip route')
+
+Commands:
+  setup                           Download Firecracker (${FC_VER}) and kernel (vmlinux-6.1.155)
+  create <name> [options]         Create a new microVM rootfs and config
+    -d, --distro <distro>           Distro alias or Docker image (default: debian)
+                                    Aliases: debian, debian13, debian12, ubuntu, ubuntu2404,
+                                             ubuntu2204, rhel, rhel8, rhel9, rocky, rocky8,
+                                             rocky9, alma, fedora, alpine
+    -c, --vcpus <n>                 vCPU count (default: ${DEFAULT_VCPUS})
+    -m, --mem <MiB>                 Memory in MiB (default: ${DEFAULT_MEM_MIB})
+    -s, --disk <size>               Disk size, e.g. 10G, 20G (default: ${DEFAULT_DISK_SIZE})
+    -o, --octet <150-250>           Force specific 192.168.<octet>.0/24 subnet
+  start <name> [--attach]         Start microVM (background by default; --attach for serial tty)
+  stop <name> [--force]           Stop microVM gracefully (Ctrl+Alt+Del) or --force (SIGKILL)
+  restart <name>                  Stop and start microVM
+  delete <name> [-y|--yes]        Stop (if running) and delete microVM
+  list                            List all VMs, state, specs, and IPs
+  ssh <name> [cmd...]             SSH into running VM as root (default password: root)
+  console <name>                  Follow VM serial console log (Ctrl+C to exit tail)
+
+Examples:
+  $(basename "$0") setup
+  $(basename "$0") create deb13 --distro debian
+  $(basename "$0") create rhel9 --distro rhel --vcpus 2 --mem 2048
+  $(basename "$0") create ubu24 --distro ubuntu
+  $(basename "$0") start deb13
+  $(basename "$0") ssh deb13
+  $(basename "$0") stop deb13
+  $(basename "$0") delete deb13 -y
+EOF
+}
+
+resolve_distro() {
+  local d="$1"
+  case "$d" in
+    debian|debian13|trixie)     echo "debian|debian:trixie" ;;
+    debian12|bookworm)          echo "debian|debian:bookworm" ;;
+    ubuntu|ubuntu2404|noble)    echo "ubuntu|ubuntu:24.04" ;;
+    ubuntu2204|jammy)           echo "ubuntu|ubuntu:22.04" ;;
+    rhel|rhel8|rocky|rocky8)     echo "rhel|rockylinux:8" ;;
+    rhel9|rocky9)               echo "rhel|rockylinux/rockylinux:9" ;;
+    alma|almalinux)             echo "rhel|almalinux:9" ;;
+    ubi9)                       echo "rhel|redhat/ubi9:latest" ;;
+    fedora)                     echo "rhel|fedora:41" ;;
+    alpine)                     echo "alpine|alpine:latest" ;;
+    *:*)
+      # Custom Docker image: infer family from name
+      case "$d" in
+        *ubuntu*)                            echo "ubuntu|${d}" ;;
+        *debian*)                            echo "debian|${d}" ;;
+        *rhel*|*rocky*|*alma*|*fedora*|*ubi*|*centos*) echo "rhel|${d}" ;;
+        *alpine*)                            echo "alpine|${d}" ;;
+        *) die "Cannot infer distro family for image '$d'. Use a known alias or debian/ubuntu/rhel/alpine image." ;;
+      esac
+      ;;
+    *)
+      die "Unknown distro '$d'. Supported: debian, debian12, ubuntu, ubuntu2204, rhel, rocky, alma, fedora, alpine (or a Docker image)."
+      ;;
+  esac
+}
+
+validate_vm_name() {
+  local name="$1"
+  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || \
+    die "Invalid VM name '$name'. Use 1-64 chars: letters, digits, '.', '_', '-'."
+}
+
+is_octet_in_use_host() {
+  local octet="$1"
+  local ignore_tap="${2:-}"
+  local prefix="192.168.${octet}."
+
+  # Check ip -br a (ignoring our own tap if restarting)
+  if ip -br a | awk -v ig="$ignore_tap" '$1 != ig {print}' | grep -qF "$prefix"; then
+    return 0
+  fi
+
+  # Check ip route
+  if ip route | awk -v ig="$ignore_tap" '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)==ig) next; print}' | grep -qF "$prefix"; then
+    return 0
+  fi
+
+  return 1
+}
+
+is_octet_used_by_vms() {
+  local octet="$1"
+  local meta
+  shopt -s nullglob
+  for meta in "${VMS_DIR}"/*/metadata.env; do
+    if grep -q "^SUBNET_OCTET=${octet}$" "$meta"; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+allocate_subnet_octet() {
+  local requested="${1:-}"
+  if [ -n "$requested" ]; then
+    [[ "$requested" =~ ^[0-9]+$ ]] && [ "$requested" -ge 2 ] && [ "$requested" -le 254 ] || \
+      die "Invalid octet '$requested' (must be 2..254)."
+    is_octet_in_use_host "$requested" && die "Subnet 192.168.${requested}.0/24 conflicts with host network ('ip -br a' / 'ip route')."
+    is_octet_used_by_vms "$requested" && die "Subnet 192.168.${requested}.0/24 is already assigned to another VM."
+    echo "$requested"
+    return 0
+  fi
+
+  local o
+  for o in $(seq "$SUBNET_MIN_OCTET" "$SUBNET_MAX_OCTET"); do
+    if ! is_octet_in_use_host "$o" && ! is_octet_used_by_vms "$o"; then
+      echo "$o"
+      return 0
+    fi
+  done
+  die "No free 192.168.<X>.0/24 subnet found in range ${SUBNET_MIN_OCTET}..${SUBNET_MAX_OCTET}."
+}
+
+vm_is_running() {
+  local vm_dir="$1"
+  local pid_file="${vm_dir}/firecracker.pid"
+  [ -f "$pid_file" ] || return 1
+  local pid
+  pid="$(cat "$pid_file" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+setup_tap_and_nat() {
+  local tap_dev="$1"
+  local tap_ip="$2"
+  local host_iface
+  host_iface="$(ip route list default | awk '{print $5; exit}')"
+  [ -n "$host_iface" ] || warn "No default route found; guest outbound NAT may not work."
+
+  sudo ip link del "$tap_dev" 2>/dev/null || true
+  sudo ip tuntap add dev "$tap_dev" mode tap user "$REAL_USER"
+  sudo ip addr add "${tap_ip}/24" dev "$tap_dev"
+  sudo ip link set dev "$tap_dev" up
+
+  sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null
+  if [ -n "$host_iface" ]; then
+    sudo iptables -t nat -C POSTROUTING -o "$host_iface" -j MASQUERADE 2>/dev/null || \
+      sudo iptables -t nat -A POSTROUTING -o "$host_iface" -j MASQUERADE
+    sudo iptables -C FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+      sudo iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    sudo iptables -C FORWARD -i "$tap_dev" -o "$host_iface" -j ACCEPT 2>/dev/null || \
+      sudo iptables -A FORWARD -i "$tap_dev" -o "$host_iface" -j ACCEPT
+  fi
+}
+
+teardown_tap() {
+  local tap_dev="$1"
+  local host_iface
+  host_iface="$(ip route list default | awk '{print $5; exit}' || true)"
+  if [ -n "$host_iface" ]; then
+    sudo iptables -D FORWARD -i "$tap_dev" -o "$host_iface" -j ACCEPT 2>/dev/null || true
+  fi
+  sudo ip link del "$tap_dev" 2>/dev/null || true
+}
+
+write_vm_config() {
+  local vm_dir="$1"
+  local rootfs="$2"
+  local vcpus="$3"
+  local mem_mib="$4"
+  local vm_mac="$5"
+  local tap_dev="$6"
+
+  cat <<EOF > "${vm_dir}/vm-config.json"
+{
+  "boot-source": {
+    "kernel_image_path": "${KERNEL_FILE}",
+    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init"
+  },
+  "drives": [
+    {
+      "drive_id": "rootfs",
+      "path_on_host": "${rootfs}",
+      "is_root_device": true,
+      "is_read_only": false
+    }
+  ],
+  "machine-config": {
+    "vcpu_count": ${vcpus},
+    "mem_size_mib": ${mem_mib}
+  },
+  "network-interfaces": [
+    {
+      "iface_id": "eth0",
+      "guest_mac": "${vm_mac}",
+      "host_dev_name": "${tap_dev}"
+    }
+  ]
+}
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Commands
+# ------------------------------------------------------------------------------
+cmd_setup() {
+  require_cmd curl tar mkfs.ext4 ip iptables
+  mkdir -p "$BIN_DIR" "$KERNEL_DIR" "$VMS_DIR"
+
+  if [ ! -x "$FC_BIN" ]; then
+    log "Downloading Firecracker ${FC_VER} (${ARCH}) to ${FC_BIN}..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VER}/firecracker-${FC_VER}-${ARCH}.tgz" \
+      | tar -xz -C "$tmp_dir"
+    install -m 0755 "${tmp_dir}/release-${FC_VER}-${ARCH}/firecracker-${FC_VER}-${ARCH}" "$FC_BIN"
+    rm -rf "$tmp_dir"
+  else
+    log "Firecracker binary already present: ${FC_BIN}"
+  fi
+
+  if [ ! -f "$KERNEL_FILE" ]; then
+    log "Downloading kernel vmlinux-6.1.155 to ${KERNEL_FILE}..."
+    curl -fsSL "${CI_BASE}/vmlinux-6.1.155" -o "$KERNEL_FILE"
+  else
+    log "Kernel already present: ${KERNEL_FILE}"
+  fi
+
+  log "Setup complete."
+}
+
+build_rootfs_from_docker() {
+  local family="$1"
+  local image="$2"
+  local vm_name="$3"
+  local vm_ip="$4"
+  local tap_ip="$5"
+  local disk_size="$6"
+  local rootfs_file="$7"
+
+  require_cmd docker mkfs.ext4
+  log "Pulling image '${image}'..."
+  docker pull "$image" >/dev/null
+
+  local cid mnt_dir
+  cid="fc-build-${vm_name}-$$"
+  mnt_dir="$(mktemp -d)"
+
+  # Expand cid/mnt_dir now because local variables are out of scope when RETURN fires
+  # shellcheck disable=SC2064
+  trap "docker rm -f '${cid}' >/dev/null 2>&1 || true; sudo umount '${mnt_dir}' >/dev/null 2>&1 || true; rmdir '${mnt_dir}' >/dev/null 2>&1 || true; trap - RETURN EXIT" RETURN EXIT
+
+  log "Configuring ${family} rootfs inside temporary container..."
+  case "$family" in
+    debian|ubuntu)
+      docker run --name "$cid" "$image" /bin/bash -c "
+        set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          systemd systemd-sysv iproute2 iputils-ping ca-certificates openssh-server curl sudo procps
+        apt-get clean
+        rm -rf /var/lib/apt/lists/*
+        echo '${vm_name}' > /etc/hostname
+        echo 'root:root' | chpasswd
+        mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system/serial-getty@ttyS0.service.d /etc/systemd/network
+        printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/99-fc.conf
+        printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I \$TERM\n' > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf
+        printf '[Match]\nName=eth0\n\n[Network]\nAddress=${vm_ip}/24\nGateway=${tap_ip}\nDNS=1.1.1.1\nDNS=8.8.8.8\n' > /etc/systemd/network/10-eth0.network
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+        systemctl enable systemd-networkd ssh || true
+      "
+      ;;
+    rhel)
+      docker run --name "$cid" "$image" /bin/bash -c "
+        set -e
+        dnf install -y systemd NetworkManager openssh-server iproute iputils curl ca-certificates passwd sudo procps-ng
+        dnf clean all
+        echo '${vm_name}' > /etc/hostname
+        echo 'root:root' | chpasswd
+        mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system/serial-getty@ttyS0.service.d /etc/NetworkManager/system-connections
+        printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/99-fc.conf
+        printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I \$TERM\n' > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf
+        cat <<NM > /etc/NetworkManager/system-connections/eth0.nmconnection
+[connection]
+id=eth0
+type=ethernet
+interface-name=eth0
+autoconnect=true
+
+[ipv4]
+method=manual
+address1=${vm_ip}/24,${tap_ip}
+dns=1.1.1.1;8.8.8.8;
+NM
+        chmod 600 /etc/NetworkManager/system-connections/eth0.nmconnection
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+        systemctl enable NetworkManager sshd || true
+      "
+      ;;
+    alpine)
+      docker run --name "$cid" "$image" /bin/sh -c "
+        set -e
+        apk add --no-cache openrc openssh iproute2 iputils curl ca-certificates sudo util-linux
+        echo '${vm_name}' > /etc/hostname
+        echo 'root:root' | chpasswd
+        rc-update add devfs sysinit
+        rc-update add dmesg sysinit
+        rc-update add mdev sysinit
+        rc-update add hwdrivers sysinit
+        rc-update add networking boot
+        rc-update add sshd default
+        sed -i 's/^#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+        printf 'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet static\n    address ${vm_ip}/24\n    gateway ${tap_ip}\n' > /etc/network/interfaces
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+        grep -q 'ttyS0' /etc/inittab || echo 'ttyS0::respawn:/sbin/agetty --autologin root --noclear ttyS0 115200 vt100' >> /etc/inittab
+      "
+      ;;
+  esac
+
+  log "Creating ${disk_size} ext4 image at ${rootfs_file}..."
+  truncate -s "$disk_size" "$rootfs_file"
+  mkfs.ext4 -F "$rootfs_file" >/dev/null
+
+  sudo mount -o loop "$rootfs_file" "$mnt_dir"
+  log "Exporting container filesystem into ext4 rootfs..."
+  docker export "$cid" | sudo tar -C "$mnt_dir" -xpf -
+
+  # Ensure /etc/hosts has localhost + vm_name
+  printf '127.0.0.1 localhost %s\n' "$vm_name" | sudo tee "${mnt_dir}/etc/hosts" >/dev/null
+
+  sudo umount "$mnt_dir"
+  rmdir "$mnt_dir"
+  chown "${REAL_USER}:${REAL_USER}" "$rootfs_file"
+}
+
+cmd_create() {
+  local name="" distro="debian" vcpus="$DEFAULT_VCPUS" mem_mib="$DEFAULT_MEM_MIB"
+  local disk_size="$DEFAULT_DISK_SIZE" req_octet=""
+
+  if [ $# -lt 1 ] || [[ "$1" == -* ]]; then
+    die "Missing VM name. Usage: $(basename "$0") create <name> [options]"
+  fi
+  name="$1"; shift
+  validate_vm_name "$name"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--distro) distro="${2:-}"; shift 2 ;;
+      -c|--vcpus)  vcpus="${2:-}"; shift 2 ;;
+      -m|--mem)    mem_mib="${2:-}"; shift 2 ;;
+      -s|--disk)   disk_size="${2:-}"; shift 2 ;;
+      -o|--octet)  req_octet="${2:-}"; shift 2 ;;
+      -h|--help)   usage; exit 0 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  [ -x "$FC_BIN" ] && [ -f "$KERNEL_FILE" ] || cmd_setup
+
+  local vm_dir="${VMS_DIR}/${name}"
+  [ ! -d "$vm_dir" ] || die "VM '${name}' already exists at ${vm_dir}."
+
+  local resolved family image
+  resolved="$(resolve_distro "$distro")"
+  family="${resolved%%|*}"
+  image="${resolved#*|}"
+
+  local octet tap_dev tap_ip vm_ip vm_mac
+  octet="$(allocate_subnet_octet "$req_octet")"
+  tap_dev="fc-vm${octet}"
+  tap_ip="192.168.${octet}.1"
+  vm_ip="192.168.${octet}.2"
+  vm_mac="$(printf '06:00:C0:A8:%02X:02' "$octet")"
+
+  mkdir -p "$vm_dir"
+  local rootfs="${vm_dir}/rootfs.ext4"
+
+  if ! build_rootfs_from_docker "$family" "$image" "$name" "$vm_ip" "$tap_ip" "$disk_size" "$rootfs"; then
+    rm -rf "$vm_dir"
+    die "Failed to build rootfs for '${name}'."
+  fi
+
+  write_vm_config "$vm_dir" "$rootfs" "$vcpus" "$mem_mib" "$vm_mac" "$tap_dev"
+
+  cat <<EOF > "${vm_dir}/metadata.env"
+VM_NAME=${name}
+DISTRO=${distro}
+FAMILY=${family}
+IMAGE=${image}
+VCPUS=${vcpus}
+MEM_MIB=${mem_mib}
+DISK_SIZE=${disk_size}
+SUBNET_OCTET=${octet}
+TAP_DEV=${tap_dev}
+TAP_IP=${tap_ip}
+VM_IP=${vm_ip}
+VM_MAC=${vm_mac}
+CREATED_AT=$(date -Iseconds)
+EOF
+
+  log "VM '${name}' created successfully!"
+  log "  Distro : ${distro} (${image})"
+  log "  Spec   : ${vcpus} vCPU, ${mem_mib} MiB RAM, ${disk_size} disk"
+  log "  Network: ${vm_ip}/24 via ${tap_dev} (${tap_ip}/24)"
+  log "  Login  : root / root"
+  log "Run '$(basename "$0") start ${name}' to boot."
+}
+
+cmd_start() {
+  local name="" attach=false
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") start <name> [--attach]"
+  name="$1"; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --attach|-f) attach=true; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  local vm_dir="${VMS_DIR}/${name}"
+  [ -f "${vm_dir}/metadata.env" ] || die "VM '${name}' not found."
+  # shellcheck source=/dev/null
+  source "${vm_dir}/metadata.env"
+
+  [ -x "$FC_BIN" ] || die "Firecracker binary missing at ${FC_BIN}. Run '$(basename "$0") setup'."
+  [ -f "$KERNEL_FILE" ] || die "Kernel missing at ${KERNEL_FILE}. Run '$(basename "$0") setup'."
+
+  if vm_is_running "$vm_dir"; then
+    die "VM '${name}' is already running (PID $(cat "${vm_dir}/firecracker.pid"))."
+  fi
+
+  if is_octet_in_use_host "$SUBNET_OCTET" "$TAP_DEV"; then
+    die "Subnet 192.168.${SUBNET_OCTET}.0/24 now conflicts with an active host interface ('ip -br a')."
+  fi
+
+  setup_tap_and_nat "$TAP_DEV" "$TAP_IP"
+
+  local api_sock="${vm_dir}/firecracker.sock"
+  local cfg="${vm_dir}/vm-config.json"
+  local pid_file="${vm_dir}/firecracker.pid"
+  local log_file="${vm_dir}/console.log"
+  rm -f "$api_sock" "$pid_file"
+
+  if $attach; then
+    log "Starting VM '${name}' (${VM_IP}) in foreground (type 'poweroff' in guest to exit)..."
+    "$FC_BIN" --api-sock "$api_sock" --config-file "$cfg"
+    rm -f "$api_sock" "$pid_file"
+    teardown_tap "$TAP_DEV"
+  else
+    log "Starting VM '${name}' (${VM_IP}) in background..."
+    setsid "$FC_BIN" --api-sock "$api_sock" --config-file "$cfg" > "$log_file" 2>&1 < /dev/null &
+    local pid=$!
+    echo "$pid" > "$pid_file"
+    sleep 0.5
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$pid_file" "$api_sock"
+      teardown_tap "$TAP_DEV"
+      die "VM '${name}' failed to start. Check ${log_file}."
+    fi
+    log "VM '${name}' is running (PID ${pid}, IP ${VM_IP})."
+    log "  SSH    : $(basename "$0") ssh ${name}"
+    log "  Console: $(basename "$0") console ${name}"
+  fi
+}
+
+cmd_stop() {
+  local name="" force=false
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") stop <name> [--force]"
+  name="$1"; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force|-f) force=true; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  local vm_dir="${VMS_DIR}/${name}"
+  [ -f "${vm_dir}/metadata.env" ] || die "VM '${name}' not found."
+  # shellcheck source=/dev/null
+  source "${vm_dir}/metadata.env"
+
+  local pid_file="${vm_dir}/firecracker.pid"
+  local api_sock="${vm_dir}/firecracker.sock"
+
+  if vm_is_running "$vm_dir"; then
+    local pid
+    pid="$(cat "$pid_file")"
+    if ! $force && [ -S "$api_sock" ] && command -v curl >/dev/null 2>&1; then
+      log "Sending graceful shutdown (Ctrl+Alt+Del) to '${name}' (PID ${pid})..."
+      curl -fsS --unix-socket "$api_sock" -X PUT \
+        -H "Accept: application/json" -H "Content-Type: application/json" \
+        -d '{"action_type":"SendCtrlAltDel"}' \
+        "http://localhost/actions" >/dev/null 2>&1 || true
+
+      local i
+      for i in $(seq 1 15); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        sleep 1
+      done
+    fi
+
+    if kill -0 "$pid" 2>/dev/null; then
+      if $force; then
+        log "Force killing '${name}' (PID ${pid})..."
+        kill -9 "$pid" 2>/dev/null || true
+      else
+        log "Terminating '${name}' (PID ${pid})..."
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 2
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+      fi
+    fi
+  else
+    log "VM '${name}' is not running."
+  fi
+
+  rm -f "$pid_file" "$api_sock"
+  teardown_tap "$TAP_DEV"
+  log "VM '${name}' stopped."
+}
+
+cmd_restart() {
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") restart <name>"
+  local name="$1"
+  cmd_stop "$name"
+  cmd_start "$name"
+}
+
+cmd_delete() {
+  local name="" yes=false
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") delete <name> [-y|--yes]"
+  name="$1"; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes) yes=true; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  local vm_dir="${VMS_DIR}/${name}"
+  [ -d "$vm_dir" ] || die "VM '${name}' not found."
+
+  if ! $yes; then
+    read -r -p "Delete VM '${name}' and its disk image? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { log "Aborted."; exit 0; }
+  fi
+
+  if [ -f "${vm_dir}/metadata.env" ]; then
+    cmd_stop "$name" --force || true
+  fi
+  rm -rf "$vm_dir"
+  log "VM '${name}' deleted."
+}
+
+cmd_list() {
+  mkdir -p "$VMS_DIR"
+  printf '%-16s %-12s %-10s %-6s %-9s %-6s %-16s %-10s\n' \
+    "NAME" "DISTRO" "STATE" "VCPU" "MEM(MiB)" "DISK" "VM_IP" "TAP"
+  printf '%-16s %-12s %-10s %-6s %-9s %-6s %-16s %-10s\n' \
+    "----" "------" "-----" "----" "--------" "----" "-----" "---"
+
+  local meta vm_dir state
+  shopt -s nullglob
+  for meta in "${VMS_DIR}"/*/metadata.env; do
+    vm_dir="$(dirname "$meta")"
+    # shellcheck source=/dev/null
+    source "$meta"
+    if vm_is_running "$vm_dir"; then
+      state="running"
+    else
+      state="stopped"
+    fi
+    printf '%-16s %-12s %-10s %-6s %-9s %-6s %-16s %-10s\n' \
+      "$VM_NAME" "$DISTRO" "$state" "$VCPUS" "$MEM_MIB" "$DISK_SIZE" "$VM_IP" "$TAP_DEV"
+  done
+  shopt -u nullglob
+}
+
+cmd_ssh() {
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") ssh <name> [cmd...]"
+  local name="$1"; shift
+  local vm_dir="${VMS_DIR}/${name}"
+  [ -f "${vm_dir}/metadata.env" ] || die "VM '${name}' not found."
+  # shellcheck source=/dev/null
+  source "${vm_dir}/metadata.env"
+
+  vm_is_running "$vm_dir" || die "VM '${name}' is not running."
+  exec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${VM_IP}" "$@"
+}
+
+cmd_console() {
+  [ $# -ge 1 ] || die "Missing VM name. Usage: $(basename "$0") console <name>"
+  local name="$1"
+  local vm_dir="${VMS_DIR}/${name}"
+  local log_file="${vm_dir}/console.log"
+  [ -f "$log_file" ] || die "No console log found for '${name}' (start the VM first)."
+  exec tail -n 100 -f "$log_file"
+}
+
+# ------------------------------------------------------------------------------
+# Main dispatch
+# ------------------------------------------------------------------------------
+[ $# -ge 1 ] || { usage; exit 1; }
+cmd="$1"; shift
+
+case "$cmd" in
+  setup)            cmd_setup "$@" ;;
+  create)           cmd_create "$@" ;;
+  start)            cmd_start "$@" ;;
+  stop)             cmd_stop "$@" ;;
+  restart)          cmd_restart "$@" ;;
+  delete|rm)        cmd_delete "$@" ;;
+  list|ls|status)   cmd_list "$@" ;;
+  ssh)              cmd_ssh "$@" ;;
+  console|logs)     cmd_console "$@" ;;
+  -h|--help|help)   usage ;;
+  *)                die "Unknown command '$cmd'. Run '$(basename "$0") --help' for usage." ;;
+esac
