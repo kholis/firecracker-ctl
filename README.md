@@ -43,6 +43,14 @@ By default, state and images are stored in `~/firecracker` (override with `FIREC
 
 *(Note: `fc-ctl create` also runs `setup` automatically if the binary or kernel is missing.)*
 
+#### Optional: Build a VPN-Enabled Kernel (`PPP`, `IPsec/ESP`, `TUN`, `WireGuard`)
+
+The default Firecracker CI kernel (`vmlinux-6.1.155`) is stripped of `PPP` and `IPsec/ESP` support. To build `vmlinux-6.1-vpn` with those features compiled in (and automatically used for new VMs):
+
+```bash
+./fc-ctl build-kernel --update-vms
+```
+
 ### 2. Create VMs
 
 ```bash
@@ -114,4 +122,5 @@ By default, state and images are stored in `~/firecracker` (override with `FIREC
 ## Environment Overrides
 
 - `FIRECRACKER_HOME`: Base directory for binaries, kernels, and VMs (default: `~/firecracker`)
+- `FIRECRACKER_KERNEL`: Override kernel image path (default: `vmlinux-6.1-vpn` if built, otherwise `vmlinux-6.1.155`)
 - `FC_VER`: Firecracker release version for `setup` (default: `v1.15.0`)

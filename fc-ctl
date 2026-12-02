@@ -18,7 +18,14 @@ KERNEL_DIR="${FIRECRACKER_HOME}/kernels"
 VMS_DIR="${FIRECRACKER_HOME}/vms"
 
 FC_BIN="${BIN_DIR}/firecracker"
-KERNEL_FILE="${KERNEL_DIR}/vmlinux-6.1.155"
+VPN_KERNEL_FILE="${KERNEL_DIR}/vmlinux-6.1-vpn"
+if [ -n "${FIRECRACKER_KERNEL:-}" ]; then
+  KERNEL_FILE="$FIRECRACKER_KERNEL"
+elif [ -f "$VPN_KERNEL_FILE" ]; then
+  KERNEL_FILE="$VPN_KERNEL_FILE"
+else
+  KERNEL_FILE="${KERNEL_DIR}/vmlinux-6.1.155"
+fi
 
 DEFAULT_VCPUS=1
 DEFAULT_MEM_MIB=1024
@@ -51,6 +58,7 @@ Networking      : Auto-assigned 192.168.<X>.0/24 (conflict-checked against 'ip -
 
 Commands:
   setup                           Download Firecracker (${FC_VER}) and kernel (vmlinux-6.1.155)
+  build-kernel [--update-vms]     Build custom 6.1 vmlinux with built-in PPP, IPsec/ESP, TUN, WireGuard
   create <name> [options]         Create a new microVM rootfs and config
     -d, --distro <distro>           Distro alias or Docker image (default: debian)
                                     Aliases: debian, debian13, debian12, ubuntu, ubuntu2404,
@@ -274,6 +282,98 @@ cmd_setup() {
   fi
 
   log "Setup complete."
+}
+
+cmd_build_kernel() {
+  local update_vms=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --update-vms) update_vms=true; shift ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+
+  require_cmd docker curl nproc
+  mkdir -p "$KERNEL_DIR"
+
+  local kver="6.1.155"
+  local cfg_url="https://raw.githubusercontent.com/firecracker-microvm/firecracker/main/resources/guest_configs/microvm-kernel-ci-${ARCH}-6.1.config"
+  local ksrc_url="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kver}.tar.xz"
+  local cpus
+  cpus="$(nproc)"
+
+  log "Building custom vmlinux-${kver} with built-in PPP, IPsec/ESP, TUN, WireGuard (${cpus} jobs)..."
+  local host_uid host_gid
+  host_uid="$(id -u "$REAL_USER")"
+  host_gid="$(id -g "$REAL_USER")"
+  docker run --rm -v "${KERNEL_DIR}:/out" -e HOST_UID="$host_uid" -e HOST_GID="$host_gid" ubuntu:24.04 /bin/bash -c "
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+      build-essential bc bison flex libelf-dev libssl-dev curl xz-utils ca-certificates
+    mkdir -p /build && cd /build
+    echo '[build-kernel] Downloading Linux ${kver}...'
+    curl -fsSL '${ksrc_url}' | tar -xJ
+    cd linux-${kver}
+    echo '[build-kernel] Downloading Firecracker 6.1 config...'
+    curl -fsSL '${cfg_url}' -o .config
+
+    ./scripts/config \
+      --enable CONFIG_TUN \
+      --enable CONFIG_PPP \
+      --enable CONFIG_PPP_BSDCOMP \
+      --enable CONFIG_PPP_DEFLATE \
+      --enable CONFIG_PPP_MPPE \
+      --enable CONFIG_PPP_ASYNC \
+      --enable CONFIG_PPP_SYNC_TTY \
+      --enable CONFIG_PPPOE \
+      --enable CONFIG_SLHC \
+      --enable CONFIG_L2TP \
+      --enable CONFIG_PPPOL2TP \
+      --enable CONFIG_NET_IPGRE_DEMUX \
+      --enable CONFIG_NET_IPGRE \
+      --enable CONFIG_WIREGUARD \
+      --enable CONFIG_XFRM \
+      --enable CONFIG_XFRM_USER \
+      --enable CONFIG_XFRM_INTERFACE \
+      --enable CONFIG_NET_KEY \
+      --enable CONFIG_INET_AH \
+      --enable CONFIG_INET_ESP \
+      --enable CONFIG_INET_IPCOMP \
+      --enable CONFIG_INET6_ESP \
+      --enable CONFIG_CRYPTO_AES \
+      --enable CONFIG_CRYPTO_CBC \
+      --enable CONFIG_CRYPTO_ECB \
+      --enable CONFIG_CRYPTO_HMAC \
+      --enable CONFIG_CRYPTO_SHA1 \
+      --enable CONFIG_CRYPTO_SHA256 \
+      --enable CONFIG_CRYPTO_SHA512 \
+      --enable CONFIG_CRYPTO_GCM \
+      --enable CONFIG_CRYPTO_CCM \
+      --enable CONFIG_CRYPTO_ARC4
+
+    make olddefconfig
+    make -j'${cpus}' vmlinux
+    cp vmlinux /out/vmlinux-6.1-vpn
+    chown \"\${HOST_UID}:\${HOST_GID}\" /out/vmlinux-6.1-vpn
+  "
+
+  KERNEL_FILE="${VPN_KERNEL_FILE}"
+  log "Built VPN-enabled kernel: ${VPN_KERNEL_FILE}"
+
+  if $update_vms; then
+    local cfg
+    shopt -s nullglob
+    for cfg in "${VMS_DIR}"/*/vm-config.json; do
+      sed -i "s|\"kernel_image_path\": \".*\"|\"kernel_image_path\": \"${VPN_KERNEL_FILE}\"|" "$cfg"
+      log "Updated $(basename "$(dirname "$cfg")") to use ${VPN_KERNEL_FILE}"
+    done
+    shopt -u nullglob
+  else
+    log "New VMs will use ${VPN_KERNEL_FILE} automatically."
+    log "To update existing VMs, run: $(basename "$0") build-kernel --update-vms"
+  fi
 }
 
 build_rootfs_from_docker() {
@@ -655,6 +755,7 @@ cmd="$1"; shift
 
 case "$cmd" in
   setup)            cmd_setup "$@" ;;
+  build-kernel)     cmd_build_kernel "$@" ;;
   create)           cmd_create "$@" ;;
   start)            cmd_start "$@" ;;
   stop)             cmd_stop "$@" ;;
