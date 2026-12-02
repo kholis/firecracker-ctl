@@ -405,7 +405,7 @@ build_rootfs_from_docker() {
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends \
-          systemd systemd-sysv iproute2 iputils-ping ca-certificates openssh-server curl sudo procps
+          systemd systemd-sysv udev iproute2 iputils-ping ca-certificates openssh-server curl sudo procps
         apt-get clean
         rm -rf /var/lib/apt/lists/*
         echo '${vm_name}' > /etc/hostname
@@ -473,8 +473,12 @@ NM
   log "Exporting container filesystem into ext4 rootfs..."
   docker export "$cid" | sudo tar -C "$mnt_dir" -xpf -
 
-  # Ensure /etc/hosts has localhost + vm_name
+  # Docker bind-mounts /etc/hosts, /etc/hostname, /etc/resolv.conf during 'docker run',
+  # so set them on the exported rootfs directly.
   printf '127.0.0.1 localhost %s\n' "$vm_name" | sudo tee "${mnt_dir}/etc/hosts" >/dev/null
+  printf '%s\n' "$vm_name" | sudo tee "${mnt_dir}/etc/hostname" >/dev/null
+  sudo rm -f "${mnt_dir}/etc/resolv.conf"
+  printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee "${mnt_dir}/etc/resolv.conf" >/dev/null
 
   sudo umount "$mnt_dir"
   rmdir "$mnt_dir"
